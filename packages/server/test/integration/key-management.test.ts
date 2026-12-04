@@ -76,10 +76,6 @@ function buildHiaOrderData(keys: TestClientKeys): string {
 function buildHcsOrderData(keys: TestClientKeys): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <HCSRequestOrderData xmlns="urn:org:ebics:H005" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:s002="http://www.ebics.org/S002">
-  <s002:SignaturePubKeyInfo>
-    <ds:X509Data><ds:X509Certificate>${certToBase64(keys.signatureCert)}</ds:X509Certificate></ds:X509Data>
-    <s002:SignatureVersion>A006</s002:SignatureVersion>
-  </s002:SignaturePubKeyInfo>
   <AuthenticationPubKeyInfo>
     <ds:X509Data><ds:X509Certificate>${certToBase64(keys.authCert)}</ds:X509Certificate></ds:X509Data>
     <AuthenticationVersion>X002</AuthenticationVersion>
@@ -88,6 +84,10 @@ function buildHcsOrderData(keys: TestClientKeys): string {
     <ds:X509Data><ds:X509Certificate>${certToBase64(keys.encCert)}</ds:X509Certificate></ds:X509Data>
     <EncryptionVersion>E002</EncryptionVersion>
   </EncryptionPubKeyInfo>
+  <s002:SignaturePubKeyInfo>
+    <ds:X509Data><ds:X509Certificate>${certToBase64(keys.signatureCert)}</ds:X509Certificate></ds:X509Data>
+    <s002:SignatureVersion>A006</s002:SignatureVersion>
+  </s002:SignaturePubKeyInfo>
   <PartnerID>${PARTNER_ID}</PartnerID>
   <UserID>${USER_ID}</UserID>
 </HCSRequestOrderData>`;
@@ -109,13 +109,17 @@ async function doUpload(
   const initDoc = parseXml(initBody);
   const txId = xpathString('//ebics:TransactionID/text()', initDoc)!;
 
+  let lastTransferBody = '';
   for (let i = 0; i < enc.numSegments; i++) {
     const transferRes = await postEbics(app, buildEbicsUploadTransferRequest(HOST_ID, clientKeys, txId, i + 1, i === enc.numSegments - 1, enc.segments[i]));
-    expect(await transferRes.text()).toContain('000000');
+    lastTransferBody = await transferRes.text();
+    expect(lastTransferBody).toContain('000000');
   }
 
   const receiptRes = await postEbics(app, buildEbicsReceiptRequest(HOST_ID, clientKeys, txId));
-  return await receiptRes.text();
+  expect(await receiptRes.text()).toContain('000000');
+  // The order is processed on the last Transfer, so its response carries the business code.
+  return lastTransferBody;
 }
 
 describe('Key Management', () => {
@@ -169,6 +173,18 @@ describe('Key Management', () => {
       expect(sub.keys.signatureCertificate).toBe(certToBase64(newKeys.signatureCert));
       expect(sub.keys.authenticationCertificate).toBe(certToBase64(newKeys.authCert));
       expect(sub.keys.encryptionCertificate).toBe(certToBase64(newKeys.encCert));
+    });
+
+    it('should reject order data with keys out of XSD order', async () => {
+      const newKeys = generateTestClientKeys();
+      const valid = buildHcsOrderData(newKeys);
+      const sigInfo = valid.match(/  <s002:SignaturePubKeyInfo>[\s\S]*?<\/s002:SignaturePubKeyInfo>\r?\n/)![0];
+      const reordered = valid.replace(sigInfo, '').replace('  <AuthenticationPubKeyInfo>', sigInfo + '  <AuthenticationPubKeyInfo>');
+      const receiptBody = await doUpload(app, store, clientKeys, bankCerts, 'HCS', reordered);
+      expect(receiptBody).toContain('090004');
+
+      const sub = store.getSubscriber(PARTNER_ID, USER_ID)!;
+      expect(sub.keys.signatureCertificate).toBe(certToBase64(clientKeys.signatureCert));
     });
   });
 
