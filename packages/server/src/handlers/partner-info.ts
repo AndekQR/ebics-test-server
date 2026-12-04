@@ -1,5 +1,5 @@
 import type { XMLBuilder } from 'xmlbuilder2/lib/interfaces.js';
-import type { Account, HostConfig } from '../store/types.js';
+import type { Account, HostConfig, SignatureClass } from '../store/types.js';
 import { SubscriberState } from '../store/types.js';
 import { EBICS_NS } from '../protocol/constants.js';
 
@@ -30,6 +30,14 @@ export const SUPPORTED_ORDER_TYPES: OrderTypeInfo[] = [
   { adminType: 'HKD', description: 'Download customer data' },
   { adminType: 'HAA', description: 'Download available order types' },
   { adminType: 'HAC', description: 'Download customer acknowledgement' },
+  { adminType: 'PTK', description: 'Download customer protocol (text)' },
+  // Distributed electronic signature (VEU)
+  { adminType: 'HVU', description: 'VEU overview' },
+  { adminType: 'HVZ', description: 'VEU overview with order details' },
+  { adminType: 'HVD', description: 'VEU state of an order' },
+  { adminType: 'HVT', description: 'VEU transaction details' },
+  { adminType: 'HVE', description: 'VEU signature' },
+  { adminType: 'HVS', description: 'VEU cancellation' },
   // Administrative uploads / key management
   { adminType: 'PUB', description: 'Send signature public key' },
   { adminType: 'HCA', description: 'Send authentication & encryption public keys' },
@@ -42,6 +50,14 @@ export const SUPPORTED_ORDER_TYPES: OrderTypeInfo[] = [
   // Business downloads (BTD) — handled by handleBtd
   { adminType: 'BTD', service: { serviceName: 'STA', scope: 'DE', msgName: 'camt.053' }, description: 'Bank statement (camt.053)' },
   { adminType: 'BTD', service: { serviceName: 'STA', scope: 'DE', msgName: 'mt940' }, description: 'Bank statement (MT940)' },
+  // SEPA Instant with payment status, notification and Verification of Payee reports
+  { adminType: 'BTU', service: { serviceName: 'SCI', scope: 'DE', serviceOption: 'VOI', msgName: 'pain.001' }, description: 'SEPA Instant Credit Transfer' },
+  { adminType: 'BTD', service: { serviceName: 'EOP', scope: 'DE', msgName: 'camt.053' }, description: 'End of period statement (camt.053)' },
+  { adminType: 'BTD', service: { serviceName: 'STM', scope: 'DE', msgName: 'camt.052' }, description: 'Intraday account report (camt.052)' },
+  { adminType: 'BTD', service: { serviceName: 'STM', scope: 'DE', serviceOption: 'SCI', msgName: 'camt.054' }, description: 'Debit/credit notification (camt.054)' },
+  { adminType: 'BTD', service: { serviceName: 'REP', scope: 'DE', serviceOption: 'SCI', msgName: 'pain.002' }, description: 'Payment status report (pain.002)' },
+  { adminType: 'BTD', service: { serviceName: 'REP', scope: 'DE', serviceOption: 'VOP', msgName: 'pain.002' }, description: 'Verification of Payee report (pain.002)' },
+  { adminType: 'BTD', service: { serviceName: 'OTH', scope: 'DE', msgName: 'wssparam' }, description: 'Real-time notification connection parameters' },
 ];
 
 /** Maps a subscriber lifecycle state to the EBICS UserStatusType integer. */
@@ -78,6 +94,8 @@ export function buildPartnerInfo(
   hostConfig: HostConfig,
   accounts: Account[],
   orderTypes: OrderTypeInfo[],
+  /** Agreed minimum number of bank-technical signatures per BTF service, reported as NumSigRequired of BTU entries */
+  minimumSignatures?: (serviceName: string) => number,
 ): void {
   const partnerInfo = parent.ele(EBICS_NS.H005, 'PartnerInfo');
 
@@ -103,16 +121,44 @@ export function buildPartnerInfo(
       addService(orderInfo, ot.service);
     }
     orderInfo.ele(EBICS_NS.H005, 'Description').txt(ot.description);
+    // NumSigRequired: "Anzahl erforderlicher EUs" (default 0), agreed per BTF between bank and customer (chapter 3.5)
+    if (ot.adminType === 'BTU' && ot.service && minimumSignatures) {
+      orderInfo.ele(EBICS_NS.H005, 'NumSigRequired').txt(String(minimumSignatures(ot.service.serviceName)));
+    }
   }
 }
 
-/** Adds the Permission entries for a subscriber's UserInfo block. */
-export function buildUserPermissions(userInfo: XMLBuilder, orderTypes: OrderTypeInfo[]): void {
+/** AdminOrderTypes that send order data to the bank: their Permission carries the user's signature class */
+const UPLOAD_ORDER_TYPES: readonly string[] = ['BTU', 'HVE', 'HVS', 'PUB', 'HCA', 'HCS', 'SPR'];
+
+/**
+ * Adds the Permission entries for a subscriber's UserInfo block. Upload order types carry the signature class
+ * (AuthorisationLevel); the spec leaves it out for downloads.
+ */
+export function buildUserPermissions(userInfo: XMLBuilder, orderTypes: OrderTypeInfo[], signatureClass: SignatureClass): void {
   for (const ot of orderTypes) {
     const perm = userInfo.ele(EBICS_NS.H005, 'Permission');
+    if (UPLOAD_ORDER_TYPES.includes(ot.adminType)) {
+      perm.att('AuthorisationLevel', signatureClass);
+    }
     perm.ele(EBICS_NS.H005, 'AdminOrderType').txt(ot.adminType);
     if (ot.service) {
       addService(perm, ot.service);
     }
   }
+}
+
+/** AdminOrderTypes of the customer protocol; a subscriber may be denied them (090003) */
+export const PROTOCOL_ORDER_TYPES: readonly string[] = ['HAC', 'PTK'];
+
+/** AdminOrderTypes of the VEU that need a bank-technical signature; not permitted for signature class T (090003) */
+export const SIGNING_ORDER_TYPES: readonly string[] = ['HVE', 'HVS'];
+
+/** The order types listed as Permission for a subscriber in HKD/HTD */
+export function permittedOrderTypes(subscriber: { protocolDownloadsAllowed: boolean; signatureClass: SignatureClass }): OrderTypeInfo[] {
+  return SUPPORTED_ORDER_TYPES.filter(
+    (ot) =>
+      (subscriber.protocolDownloadsAllowed || !PROTOCOL_ORDER_TYPES.includes(ot.adminType)) &&
+      (subscriber.signatureClass !== 'T' || !SIGNING_ORDER_TYPES.includes(ot.adminType)),
+  );
 }

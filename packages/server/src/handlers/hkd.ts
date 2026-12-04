@@ -5,6 +5,7 @@ import { EBICS_NS } from '../protocol/constants.js';
 import {
   buildPartnerInfo,
   buildUserPermissions,
+  permittedOrderTypes,
   userStatusFromState,
   SUPPORTED_ORDER_TYPES,
 } from './partner-info.js';
@@ -23,7 +24,9 @@ export function handleHkd(
   const root = create({ version: '1.0', encoding: 'UTF-8' })
     .ele(EBICS_NS.H005, 'HKDResponseOrderData');
 
-  buildPartnerInfo(root, subscriber.partnerId, hostConfig, accounts, SUPPORTED_ORDER_TYPES);
+  buildPartnerInfo(root, subscriber.partnerId, hostConfig, accounts, SUPPORTED_ORDER_TYPES, (serviceName) =>
+    store.getMinimumSignatures(subscriber.partnerId, serviceName),
+  );
 
   for (const sub of allSubscribers) {
     const userInfo = root.ele(EBICS_NS.H005, 'UserInfo');
@@ -32,7 +35,7 @@ export function handleHkd(
       .att('Status', userStatusFromState(sub.state))
       .txt(sub.userId);
     userInfo.ele(EBICS_NS.H005, 'Name').txt(sub.userId);
-    buildUserPermissions(userInfo, SUPPORTED_ORDER_TYPES);
+    buildUserPermissions(userInfo, permittedOrderTypes(sub), sub.signatureClass);
   }
 
   return root.end({ prettyPrint: true });

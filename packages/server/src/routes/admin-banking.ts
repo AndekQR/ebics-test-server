@@ -3,6 +3,8 @@ import type { AppStore } from '../store/types.js';
 import { calculateIban, validateBic, validateBlz } from '../banking/iban.js';
 import { generateCamt053 } from '../banking/generators/camt053.js';
 import { generateMt940 } from '../banking/generators/mt940.js';
+import { generateCamt052 } from '../banking/generators/camt052.js';
+import { generateCamt054 } from '../banking/generators/camt054.js';
 
 export function createBankingAdminRoute(store: AppStore) {
   const app = new Hono();
@@ -87,6 +89,8 @@ export function createBankingAdminRoute(store: AppStore) {
       personId: number;
       currency?: string;
       name: string;
+      /** Optional national account number (up to 10 digits), e.g. to recreate a client's real IBAN */
+      accountNumber?: string;
     }>();
 
     const bankConfig = store.getBankConfig();
@@ -95,9 +99,15 @@ export function createBankingAdminRoute(store: AppStore) {
     const person = store.getPerson(body.personId);
     if (!person) return c.json({ error: 'Person not found' }, 404);
 
-    const seq = store.getNextAccountSequence();
-    const accountNumber = seq.toString().padStart(10, '0');
+    const requested = body.accountNumber?.replace(/\s/g, '');
+    if (requested && !/^\d{1,10}$/.test(requested)) {
+      return c.json({ error: 'Invalid account number: up to 10 digits' }, 400);
+    }
+    const accountNumber = (requested || store.getNextAccountSequence().toString()).padStart(10, '0');
     const iban = calculateIban(bankConfig.blz, accountNumber);
+    if (store.getAccountByIban(iban)) {
+      return c.json({ error: `Account ${iban} already exists` }, 409);
+    }
 
     const account = store.createAccount({
       personId: body.personId,
@@ -147,6 +157,47 @@ export function createBankingAdminRoute(store: AppStore) {
   app.delete('/partners/:partnerId/accounts/:accountId', (c) => {
     store.revokeAccountAccess(c.req.param('partnerId'), parseInt(c.req.param('accountId'), 10));
     return c.json({ status: 'revoked' });
+  });
+
+  // Minimum number of bank-technical signatures agreed with the customer, optionally per BTF service (EBICS 3.0.2 chapter 3.5)
+
+  app.get('/partners/:partnerId/minimum-signatures', (c) => {
+    return c.json(store.getMinimumSignatureRules(c.req.param('partnerId')));
+  });
+
+  /** { minimumSignatures: 1 | 2 | null, serviceName?: "SCI" }: sets the rule of the customer or of one service; null removes it */
+  app.put('/partners/:partnerId/minimum-signatures', async (c) => {
+    const partnerId = c.req.param('partnerId');
+    const body = (await c.req.json().catch(() => ({}))) as { minimumSignatures?: unknown; serviceName?: unknown };
+    if (body.minimumSignatures !== 1 && body.minimumSignatures !== 2 && body.minimumSignatures !== null) {
+      return c.json({ error: 'minimumSignatures must be 1, 2 or null (removes the rule)' }, 400);
+    }
+    // ServiceNameStringType: three characters of [A-Z0-9]
+    if (body.serviceName !== undefined && (typeof body.serviceName !== 'string' || !/^[A-Z0-9]{3}$/.test(body.serviceName))) {
+      return c.json({ error: 'serviceName must be a BTF service name of three characters A-Z or 0-9, e.g. SCI' }, 400);
+    }
+    store.setMinimumSignatures(partnerId, body.minimumSignatures, body.serviceName);
+    return c.json(store.getMinimumSignatureRules(partnerId));
+  });
+
+  // Contractual agreements of the customer that decide how uploads are authorised (EBICS 3.0.2 chapter 3.14)
+
+  app.get('/partners/:partnerId/agreements', (c) => {
+    return c.json(store.getCustomerAgreements(c.req.param('partnerId')));
+  });
+
+  /** { veu?: boolean, signingOutsideEbics?: boolean } */
+  app.patch('/partners/:partnerId/agreements', async (c) => {
+    const partnerId = c.req.param('partnerId');
+    const body = (await c.req.json().catch(() => ({}))) as { veu?: unknown; signingOutsideEbics?: unknown };
+    const patch: { veu?: boolean; signingOutsideEbics?: boolean } = {};
+    for (const key of ['veu', 'signingOutsideEbics'] as const) {
+      if (body[key] === undefined) continue;
+      if (typeof body[key] !== 'boolean') return c.json({ error: `${key} must be a boolean` }, 400);
+      patch[key] = body[key] as boolean;
+    }
+    if (Object.keys(patch).length === 0) return c.json({ error: 'veu or signingOutsideEbics is required' }, 400);
+    return c.json(store.updateCustomerAgreements(partnerId, patch));
   });
 
   // Bookings
@@ -222,6 +273,16 @@ export function createBankingAdminRoute(store: AppStore) {
     if (format === 'mt940') {
       const content = generateMt940(account, bankConfig, bookings, openingBalance, fromDate, toDate);
       return c.text(content);
+    }
+
+    if (format === 'camt.052') {
+      const content = generateCamt052([{ account, person, bankConfig, bookings, openingBalanceCents: openingBalance }], fromDate, toDate);
+      return c.body(content, 200, { 'Content-Type': 'application/xml; charset=utf-8' });
+    }
+
+    if (format === 'camt.054') {
+      const content = generateCamt054([{ account, person, bankConfig, bookings }]);
+      return c.body(content, 200, { 'Content-Type': 'application/xml; charset=utf-8' });
     }
 
     const content = generateCamt053(account, person, bankConfig, bookings, openingBalance, fromDate, toDate);

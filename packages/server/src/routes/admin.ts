@@ -1,11 +1,47 @@
 import { Hono } from 'hono';
-import type { AppStore } from '../store/types.js';
+import type { AppStore, Subscriber } from '../store/types.js';
 import { SubscriberState } from '../store/types.js';
-import { generateBankKeys } from '../bank/bank-keys.js';
+import { bankPublicKeyDigest, generateBankKeys, rotateBankKeys } from '../bank/bank-keys.js';
 import { createBankingAdminRoute } from './admin-banking.js';
 import { calculateIban } from '../banking/iban.js';
+import { createPaymentsAdminRoute } from './admin-payments.js';
+import { createVeuAdminRoute } from './admin-veu.js';
+import { createRealtimeAdminRoute } from './admin-realtime.js';
+import { RealtimeHub } from '../realtime/notifications.js';
+import { recordSubscriberActivated } from '../banking/order-events.js';
+import {
+  allowPreActivation,
+  describeEnvFlags,
+  hacDownloadEvents,
+  hacFormat,
+  vopConfirmationRequired,
+  vopDefaultStatus,
+  wssOneTimeTokens,
+} from '../config/feature-flags.js';
+import { isStrictValidation } from '../banking/validation.js';
+import { SIGNATURE_CLASSES, isSignatureClass } from '../banking/signatures.js';
 
-export function createAdminRoute(store: AppStore, hostId?: string) {
+type SubscriberSettings = Partial<Pick<Subscriber, 'protocolDownloadsAllowed' | 'signatureClass'>>;
+type SubscriberSettingsInput = { protocolDownloadsAllowed?: unknown; signatureClass?: unknown };
+
+/** Validates subscriber settings: optional on POST /subscribers, at least one on PATCH */
+function parseSubscriberSettings(input: SubscriberSettingsInput, required: boolean): SubscriberSettings | { error: string } {
+  const settings: SubscriberSettings = {};
+  if (input.protocolDownloadsAllowed !== undefined) {
+    if (typeof input.protocolDownloadsAllowed !== 'boolean') return { error: 'protocolDownloadsAllowed must be a boolean' };
+    settings.protocolDownloadsAllowed = input.protocolDownloadsAllowed;
+  }
+  if (input.signatureClass !== undefined) {
+    if (!isSignatureClass(input.signatureClass)) return { error: `signatureClass must be one of ${SIGNATURE_CLASSES.join(', ')}` };
+    settings.signatureClass = input.signatureClass;
+  }
+  if (required && Object.keys(settings).length === 0) {
+    return { error: 'protocolDownloadsAllowed or signatureClass is required' };
+  }
+  return settings;
+}
+
+export function createAdminRoute(store: AppStore, hostId?: string, realtime: RealtimeHub = new RealtimeHub(store)) {
   const app = new Hono();
 
   app.get('/host', (c) => {
@@ -16,8 +52,10 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
       bankKeys: {
         authenticationVersion: config.bankKeys.authenticationVersion,
         authenticationCertificate: config.bankKeys.authenticationCertificate,
+        authenticationPublicKeyDigest: bankPublicKeyDigest(config.bankKeys.authenticationCertificate),
         encryptionVersion: config.bankKeys.encryptionVersion,
         encryptionCertificate: config.bankKeys.encryptionCertificate,
+        encryptionPublicKeyDigest: bankPublicKeyDigest(config.bankKeys.encryptionCertificate),
       },
     });
   });
@@ -28,6 +66,20 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
     store.setHostConfig({ hostId: body.hostId, bankKeys });
     store.logActivity({ eventType: 'host_configured', details: { hostId: body.hostId } });
     return c.json({ hostId: body.hostId, status: 'configured' });
+  });
+
+  /**
+   * Bank key change: new bank keys; requests with the old digests get EBICS_BANK_PUBKEY_UPDATE_REQUIRED (091008).
+   * `{ "signWithPreviousKeys": true }` signs the new certificates with the old keys (EBICS 3.0.2 chapter 4.6.2).
+   */
+  app.post('/host/bank-keys/rotate', async (c) => {
+    const config = store.getHostConfig();
+    if (!config) return c.json({ error: 'Host not configured' }, 404);
+    const body = await c.req.json<{ signWithPreviousKeys?: boolean }>().catch(() => ({}) as { signWithPreviousKeys?: boolean });
+    const signWithPreviousKeys = body.signWithPreviousKeys === true;
+    store.setHostConfig(rotateBankKeys(config, { signWithPreviousKeys }));
+    store.logActivity({ eventType: 'bank_keys_rotated', details: { hostId: config.hostId, signWithPreviousKeys } });
+    return c.json({ hostId: config.hostId, status: 'rotated' });
   });
 
   app.get('/stats', (c) => {
@@ -44,10 +96,12 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
   });
 
   app.post('/subscribers', async (c) => {
-    const body = await c.req.json<{ partnerId: string; userId: string }>();
+    const body = await c.req.json<{ partnerId: string; userId: string } & SubscriberSettingsInput>();
     if (!body?.partnerId || !body?.userId) {
       return c.json({ error: 'partnerId and userId are required' }, 400);
     }
+    const settings = parseSubscriberSettings(body, false);
+    if ('error' in settings) return c.json({ error: settings.error }, 400);
 
     if (store.getSubscriber(body.partnerId, body.userId)) {
       return c.json(
@@ -56,7 +110,9 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
       );
     }
 
-    const subscriber = store.createSubscriber(body.partnerId, body.userId);
+    store.createSubscriber(body.partnerId, body.userId);
+    store.updateSubscriberSettings(body.partnerId, body.userId, settings);
+    const subscriber = store.getSubscriber(body.partnerId, body.userId)!;
     store.logActivity({
       eventType: 'subscriber_created',
       partnerId: body.partnerId,
@@ -74,6 +130,21 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
     const subscriber = store.getSubscriber(partnerId, userId);
     if (!subscriber) return c.json({ error: 'Not found' }, 404);
     return c.json(subscriber);
+  });
+
+  /**
+   * Per-subscriber settings: protocolDownloadsAllowed (HAC and PTK, otherwise 090003) and signatureClass (E, A, B
+   * or T: whether uploads execute, wait in the VEU or are rejected, and whether the user can sign in the VEU)
+   */
+  app.patch('/subscribers/:partnerId/:userId', async (c) => {
+    const { partnerId, userId } = c.req.param();
+    if (!store.getSubscriber(partnerId, userId)) return c.json({ error: 'Not found' }, 404);
+    const settings = parseSubscriberSettings((await c.req.json().catch(() => ({}))) as SubscriberSettingsInput, true);
+    if ('error' in settings) return c.json({ error: settings.error }, 400);
+
+    store.updateSubscriberSettings(partnerId, userId, settings);
+    store.logActivity({ eventType: 'subscriber_updated', partnerId, userId, details: { ...settings } });
+    return c.json(store.getSubscriber(partnerId, userId));
   });
 
   app.post('/subscribers/:partnerId/:userId/activate', (c) => {
@@ -96,6 +167,7 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
     });
 
     ensureBankingEntities(store, partnerId, userId);
+    recordSubscriberActivated(store, partnerId, userId);
 
     return c.json({ ...store.getSubscriber(partnerId, userId) });
   });
@@ -195,12 +267,21 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
   app.post('/download-data', async (c) => {
     const body = await c.req.json<{
       serviceName: string;
+      serviceOption?: string;
       msgName?: string;
       content: string;
       contentType?: 'text' | 'base64';
     }>();
-    store.upsertDownloadData(body.serviceName, body.msgName, body.content, body.contentType ?? 'text');
+    if (!body?.serviceName || typeof body.content !== 'string') {
+      return c.json({ error: 'serviceName and content are required' }, 400);
+    }
+    store.upsertDownloadData(body.serviceName, body.msgName || undefined, body.content, body.contentType ?? 'text', body.serviceOption || undefined);
     return c.json({ status: 'ok', serviceName: body.serviceName });
+  });
+
+  app.delete('/download-data/:id', (c) => {
+    store.deleteDownloadData(parseInt(c.req.param('id'), 10));
+    return c.json({ status: 'deleted' });
   });
 
   app.get('/download-data', (c) => {
@@ -218,6 +299,25 @@ export function createAdminRoute(store: AppStore, hostId?: string) {
   });
 
   app.route('/banking', createBankingAdminRoute(store));
+
+  app.get('/config/flags', (c) => {
+    return c.json({
+      hacFormat: hacFormat(),
+      vopDefault: vopDefaultStatus(),
+      strictValidation: isStrictValidation(),
+      allowPreActivation: allowPreActivation(),
+      hacDownloadEvents: hacDownloadEvents(),
+      vopConfirmation: vopConfirmationRequired(),
+      wssOneTimeTokens: wssOneTimeTokens(),
+    });
+  });
+
+  /** Every environment flag with label, description, default, allowed values and current value */
+  app.get('/config/env-flags', (c) => c.json(describeEnvFlags()));
+
+  app.route('/', createPaymentsAdminRoute(store));
+  app.route('/', createVeuAdminRoute(store));
+  app.route('/', createRealtimeAdminRoute(realtime));
 
   app.post('/reset', (c) => {
     store.reset();

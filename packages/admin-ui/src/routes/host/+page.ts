@@ -1,6 +1,6 @@
-import { getHost } from '$lib/api.js';
+import { getEnvFlags, getHost } from '$lib/api.js';
 
 export async function load() {
-  const host = await getHost().catch(() => null);
-  return { host };
+  const [host, envFlags] = await Promise.all([getHost().catch(() => null), getEnvFlags().catch(() => null)]);
+  return { host, envFlags };
 }

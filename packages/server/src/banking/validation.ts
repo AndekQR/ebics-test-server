@@ -1,6 +1,7 @@
 import { xpathSelect } from '../protocol/xml-parser.js';
 import { validateIban, validateBic } from './iban.js';
 import type { AppStore } from '../store/types.js';
+import { strictValidation } from '../config/feature-flags.js';
 
 /**
  * Thrown when an uploaded payment carries a malformed IBAN or BIC. The BTU
@@ -28,6 +29,27 @@ export class OrderAuthError extends Error {
 }
 
 /**
+ * Thrown when the bank refuses an upload for missing authorisation (EBICS 3.0.2 chapter 3.14): an upload with
+ * SignatureFlag whose signatures do not authorise it and that does not request the VEU (090003
+ * EBICS_AUTHORISATION_ORDER_IDENTIFIER_FAILED, DS19 signature rights insufficient), an upload without SignatureFlag
+ * of a customer without agreement on authorisation outside EBICS (090003, DS0A signatures required), or an upload
+ * requesting the VEU of a customer without VEU agreement (091007 EBICS_DISTRIBUTED_SIGNATURE_AUTHORISATION_FAILED, DS0A).
+ */
+export class SignatureAuthorisationError extends Error {
+  /** Reason code of ES_VERIFICATION in the customer protocol */
+  readonly reasonCode: string;
+  /** The VEU was requested but not agreed: 091007 instead of 090003 */
+  readonly veuAgreementMissing: boolean;
+
+  constructor(message: string, options: { reasonCode?: string; veuAgreementMissing?: boolean } = {}) {
+    super(message);
+    this.name = 'SignatureAuthorisationError';
+    this.reasonCode = options.reasonCode ?? 'DS19';
+    this.veuAgreementMissing = options.veuAgreementMissing ?? false;
+  }
+}
+
+/**
  * Validate the ordering party's own account: the debtor for a credit transfer
  * (pain.001), the creditor for a direct debit (pain.008). Under strict mode the
  * account must exist at this bank and the uploading partner must have access to
@@ -51,15 +73,9 @@ export function validateOrderingAccount(
   }
 }
 
-/**
- * Strict validation is on by default: the server rejects malformed IBAN/BIC
- * values like a real bank, which is what makes the test server useful for
- * catching client bugs. Set EBICS_STRICT_VALIDATION=false to relax it and book
- * deliberately rough data anyway.
- */
+/** EBICS_STRICT_VALIDATION, on by default (described in ENV_FLAGS in config/feature-flags.ts) */
 export function isStrictValidation(): boolean {
-  const v = process.env['EBICS_STRICT_VALIDATION'];
-  return v !== 'false' && v !== '0';
+  return strictValidation();
 }
 
 /**

@@ -1,9 +1,37 @@
 # HAC (Customer Acknowledgement / Kundenprotokoll) — Implementation Plan
 
-Status: PLAN (2026-09-08). Current `handlers/hac.ts` emits a made-up `<HACResponseOrderData>` that
-no real client can parse. Replace it with the pain.002.001.03-format report that BIL, Spuerkeess and
-Sparkasse actually send, so the luxfit `HacProcessingService` (and any other client) can be tested
-end-to-end: upload → OrderID → lifecycle events → FINAL_POS / FINAL_NEG.
+Status: IMPLEMENTED (2026-09-12) behind `EBICS_HAC_FORMAT=pain.002`. The legacy `<HACResponseOrderData>`
+stays the default HAC output; the event ledger is recorded in both modes. Original goal: replace the
+made-up format with the pain.002.001.03-format report that BIL, Spuerkeess and Sparkasse actually send,
+so the luxfit `HacProcessingService` (and any other client) can be tested end-to-end: upload → OrderID →
+lifecycle events → FINAL_POS / FINAL_NEG.
+
+Deviations from the plan below (updated 2026-09-13):
+
+- `FILE_DOWNLOAD` events only with `EBICS_HAC_DOWNLOAD_EVENTS=true`. Every download except HAC and PTK
+  then gets its own OrderID and carries the BTF attributes of the request.
+- No dialect or language flags: one German, Sparkasse-style attribute set. `Scope` and `ContainerType`
+  appear only when an event carries them.
+- `090003` is a per-subscriber setting instead of a flag: `protocolDownloadsAllowed` on the subscriber
+  (admin API `PATCH /api/subscribers/:partnerId/:userId`, toggle on the subscriber page) covers HAC and
+  PTK, and HKD/HTD leave both out of that user's permissions.
+- Admin routes are `GET/POST /api/hac-events`, `GET /api/hac/report?partnerId=` and
+  `POST /api/payments/:id/release|cancel|reject` instead of `/api/uploaded-orders/:id/hac/final`.
+  `GET /api/ptk/report?partnerId=` previews the text protocol.
+- Held uploads additionally produce `VEU_FORWARDING`, `VEU_VERIFICATION_END` and `VEU_CANCEL_ORDER`
+  events. Orders are held when they request EDS and the uploader's signature class does not authorise them
+  alone (class A, B or T), or when `EBICS_VOP_CONFIRMATION=true` and the VoP group result is not RCVC.
+- Uploads with SignatureFlag but without `requestEDS` whose signature class does not authorise the order are
+  refused with `090003` (EBICS 3.0.2 chapter 3.14): `FILE_UPLOAD`, `ES_VERIFICATION` with `DS19` and `ORDER_HAC_FINAL_NEG`.
+- Uploads, PUB, HCA and HCS whose electronic signatures fail verification produce `FILE_UPLOAD`,
+  `ES_VERIFICATION` with the reason of the failed check (`DS0B` incorrect, `DS0C` signer blocked, `DS0E` no public
+  key, `DS0G` signer not authorised or of another customer, `DS14` unknown user, `DS16` wrong key version, `DS26`
+  same user twice, `DS27` not activated, `DS08`/`DS09`/`TD03` undecodable signature data) and `ORDER_HAC_FINAL_NEG`.
+- VEU signatures (HVE) produce `ES_UPLOAD` and one `ES_VERIFICATION` per signer under the HVE's own OrderID, with the BTU
+  order as reference. An HVE or HVS whose EUs fail verification only returns the error code. Cancellations (HVS, or the bank-side `/api/veu/orders` API) produce
+  `VEU_CANCEL_ORDER` under the HVS OrderID.
+- PTK renders the same ledger as ISO-8859-1 text. Without a DateRange it returns only entries not yet
+  fetched via PTK.
 
 ## 1. What real banks send (observed in luxfit prod, 5 active configs, 851 HAC pulls)
 
@@ -209,9 +237,9 @@ default `bil`) picks the attribute set (Scope/ContainerType only for `sparkasse`
 
 ### 3.5 Return-code realism
 
-- Subscriber not authorised for HAC → `090003` (add a per-subscriber `order_types` allow-list? overkill;
-  feature-flag `EBICS_HAC_DENY_PARTNERS=comma,list` is enough for the luxfit "090003 → surface in admin"
-  test).
+- Subscriber not authorised for HAC → `090003`. Implemented as a per-subscriber
+  `protocolDownloadsAllowed` setting (admin API/UI) rather than an environment flag, which is enough for
+  the luxfit "090003 → surface in admin" test.
 
 ### 3.6 Admin API / UI
 

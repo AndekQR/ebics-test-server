@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { privateDecrypt, createDecipheriv, constants } from 'node:crypto';
+import { privateDecrypt, createDecipheriv, constants, X509Certificate } from 'node:crypto';
 import { createTestApp, postEbics, HOST_ID, PARTNER_ID, USER_ID } from '../helpers/test-server.js';
 import {
+  esSigner,
   generateTestClientKeys,
   buildIniRequest,
   buildHiaRequest,
@@ -10,6 +11,7 @@ import {
   buildEbicsReceiptRequest,
   buildEbicsUploadTransferRequest,
   buildEbicsKeyMgmtUploadInitRequest,
+  buildEbicsSprRequest,
   encryptUploadContent,
   decryptDownloadResponse,
   type BankCerts,
@@ -102,7 +104,7 @@ async function doUpload(
   content: string,
 ): Promise<string> {
   const bankEncPubKey = getBankEncPubKey(store);
-  const enc = encryptUploadContent(content, bankEncPubKey, PARTNER_ID, USER_ID);
+  const enc = encryptUploadContent(content, bankEncPubKey, esSigner(PARTNER_ID, USER_ID, clientKeys));
   const initRes = await postEbics(app, buildEbicsKeyMgmtUploadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, orderType, enc));
   const initBody = await initRes.text();
   expect(initBody).toContain('000000');
@@ -188,11 +190,61 @@ describe('Key Management', () => {
     });
   });
 
+  describe('bank key change', () => {
+    it('should reject the old bank key digests with EBICS_BANK_PUBKEY_UPDATE_REQUIRED until HPB', async () => {
+      const before = await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HTD'));
+      expect(await before.text()).toContain('<ReturnCode>000000</ReturnCode>');
+
+      const rotateRes = await app.request('/api/host/bank-keys/rotate', { method: 'POST' });
+      expect(rotateRes.status).toBe(200);
+
+      const stale = await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HTD'));
+      expect(await stale.text()).toContain('<ReturnCode>091008</ReturnCode>');
+
+      const hpbRes = await postEbics(app, buildHpbRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys));
+      expect(await hpbRes.text()).toContain('000000');
+
+      const hostConfig = store.getHostConfig()!;
+      const newBankCerts = {
+        authCertPem: hostConfig.bankKeys.authenticationCertificate,
+        encCertPem: hostConfig.bankKeys.encryptionCertificate,
+      };
+      expect(newBankCerts.authCertPem).not.toBe(bankCerts.authCertPem);
+      const after = await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, newBankCerts, 'HTD'));
+      expect(await after.text()).toContain('<ReturnCode>000000</ReturnCode>');
+    });
+
+    it('should sign the new bank certificates with the old keys when asked', async () => {
+      const rotateRes = await app.request('/api/host/bank-keys/rotate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ signWithPreviousKeys: true }),
+      });
+      expect(rotateRes.status).toBe(200);
+
+      const rotated = store.getHostConfig()!.bankKeys;
+      const oldAuth = new X509Certificate(bankCerts.authCertPem);
+      expect(new X509Certificate(rotated.authenticationCertificate).verify(oldAuth.publicKey)).toBe(true);
+
+      const stale = await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HTD'));
+      expect(await stale.text()).toContain('<ReturnCode>091008</ReturnCode>');
+    });
+
+    it('should keep rejecting keys from earlier rotations', async () => {
+      await app.request('/api/host/bank-keys/rotate', { method: 'POST' });
+      await app.request('/api/host/bank-keys/rotate', { method: 'POST' });
+
+      const res = await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HTD'));
+      expect(await res.text()).toContain('<ReturnCode>091008</ReturnCode>');
+      expect(store.getHostConfig()!.retiredBankKeyDigests).toHaveLength(4);
+    });
+  });
+
   describe('SPR — suspend subscriber', () => {
     it('should suspend subscriber', async () => {
       const sprRes = await postEbics(
         app,
-        buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'SPR'),
+        buildEbicsSprRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, getBankEncPubKey(store)),
       );
       expect(await sprRes.text()).toContain('000000');
 
@@ -200,14 +252,15 @@ describe('Key Management', () => {
       expect(sub.state).toBe(SubscriberState.SUSPENDED);
     });
 
-    it('should reject requests after suspension', async () => {
-      await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'SPR'));
+    // Chapter 5.5.1.2.1: unknown subscribers and wrong states are not revealed to an unauthenticated sender
+    it('should reject requests after suspension with EBICS_AUTHENTICATION_FAILED', async () => {
+      await postEbics(app, buildEbicsSprRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, getBankEncPubKey(store)));
 
       const hpdRes = await postEbics(
         app,
         buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HPD'),
       );
-      expect(await hpdRes.text()).toContain('091004');
+      expect(await hpdRes.text()).toContain('061001');
     });
   });
 
@@ -220,12 +273,12 @@ describe('Key Management', () => {
       expect(await res.text()).toContain('091011');
     });
 
-    it('should reject unknown user', async () => {
+    it('should reject unknown user with EBICS_AUTHENTICATION_FAILED', async () => {
       const res = await postEbics(
         app,
         buildEbicsDownloadInitRequest(HOST_ID, 'NOPARTNER', 'NOUSER', clientKeys, bankCerts, 'HPD'),
       );
-      expect(await res.text()).toContain('091003');
+      expect(await res.text()).toContain('061001');
     });
   });
 });

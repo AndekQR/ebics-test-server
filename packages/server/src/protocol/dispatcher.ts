@@ -5,10 +5,11 @@ import { handleHev } from '../handlers/hev.js';
 import { handleIni } from '../handlers/ini.js';
 import { handleHia } from '../handlers/hia.js';
 import { handleHpb } from '../handlers/hpb.js';
-import { getRootElementName, xpathString } from './xml-parser.js';
+import { getRootElementName, xpathSelect, xpathString } from './xml-parser.js';
 import { ReturnCode } from './return-codes.js';
 import { buildKeyManagementResponse, buildEbicsResponse, type EbicsResponseOptions } from './xml-builder.js';
-import { verifyAuthSignature, extractPublicKeyFromCertBase64 } from './xml-signature.js';
+import { extractPublicKeyFromCertBase64 } from './xml-signature.js';
+import { authenticateRequest, requestSystemId } from './request-authentication.js';
 import { generateTransactionId, base64Decode } from './crypto.js';
 import { prepareDownload } from './download-pipeline.js';
 import { handleHpd } from '../handlers/hpd.js';
@@ -24,10 +25,22 @@ import { handleHca as handleHcaKeyMgmt } from '../handlers/hca.js';
 import { handleHcs } from '../handlers/hcs.js';
 import { decryptUpload } from './upload-pipeline.js';
 import { logError } from '../logger.js';
+import { createZip } from './zip.js';
+import { validatePayload } from './xml-validator.js';
+import type { DownloadOrderData, DownloadPayload } from '../handlers/handler-types.js';
+import { OrderRejection } from '../handlers/handler-types.js';
+import { recordEvent, recordUploadCompleted, recordUploadRejected } from '../banking/order-events.js';
+import { handleHvd, handleHvt, handleHvu, handleHvz, processVeuSignature } from '../handlers/veu.js';
+import { handlePtk } from '../handlers/ptk.js';
+import { SignatureCheckError, decryptSignatureData, verifyUserSignatureData } from '../banking/electronic-signatures.js';
+import { hacDownloadEvents } from '../config/feature-flags.js';
+import { PROTOCOL_ORDER_TYPES } from '../handlers/partner-info.js';
 
 export interface DispatcherConfig {
   hostId: string;
   store: AppStore;
+  /** Validate generated camt / pain.002 documents against their ISO 20022 schemas (violations are logged) */
+  validatePayloads?: boolean;
 }
 
 export type DownloadOrderHandler = (
@@ -35,7 +48,7 @@ export type DownloadOrderHandler = (
   subscriber: Subscriber,
   hostConfig: HostConfig,
   store: AppStore,
-) => string | null;
+) => DownloadOrderData;
 
 export async function dispatch(ctx: HandlerContext, config: DispatcherConfig): Promise<HandlerResult> {
   const rootElement = getRootElementName(ctx.doc);
@@ -172,27 +185,28 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     return errorResponse(ReturnCode.EBICS_INVALID_REQUEST);
   }
 
-  const subscriber = store.getSubscriber(partnerId, userId);
-  if (!subscriber) {
-    return errorResponse(ReturnCode.EBICS_USER_UNKNOWN);
+  // Authenticity (chapters 3.7, 5.5.1.2.1): with SystemID a technical subscriber signs for the subscriber of UserID
+  const systemId = requestSystemId(ctx.doc);
+  const authenticated = authenticateRequest(ctx.doc, store, { partnerId, userId, systemId }, (s) => s.state === SubscriberState.READY);
+  if ('error' in authenticated) {
+    return errorResponse(authenticated.error);
   }
-
-  if (subscriber.state !== SubscriberState.READY) {
-    return errorResponse(ReturnCode.EBICS_INVALID_USER_STATE);
-  }
-
-  if (!subscriber.keys.authenticationCertificate) {
-    return errorResponse(ReturnCode.EBICS_INVALID_USER_STATE);
-  }
-
-  const subscriberAuthPubKey = extractPublicKeyFromCertBase64(subscriber.keys.authenticationCertificate);
-  if (!verifyAuthSignature(ctx.doc, subscriberAuthPubKey)) {
-    return errorResponse(ReturnCode.EBICS_AUTHENTICATION_FAILED);
-  }
+  const { subscriber } = authenticated;
+  // Responses for a technical subscriber are encrypted with its encryption key (chapter 3.7)
+  const recipient = authenticated.technical ?? subscriber;
 
   const hostConfig = store.getHostConfig();
   if (!hostConfig) {
     return errorResponse(ReturnCode.EBICS_INTERNAL_ERROR);
+  }
+
+  // After a bank key change the client still names the old bank keys and has to download them again with HPB
+  const bankPubKeyDigests = [
+    xpathString('//ebics:header/ebics:static/ebics:BankPubKeyDigests/ebics:Authentication/text()', ctx.doc),
+    xpathString('//ebics:header/ebics:static/ebics:BankPubKeyDigests/ebics:Encryption/text()', ctx.doc),
+  ];
+  if (bankPubKeyDigests.some((digest) => digest && hostConfig.retiredBankKeyDigests?.includes(digest.trim()))) {
+    return errorResponse(ReturnCode.EBICS_BANK_PUBKEY_UPDATE_REQUIRED);
   }
 
   const orderType = xpathString('//ebics:OrderDetails/ebics:AdminOrderType/text()', ctx.doc);
@@ -205,10 +219,24 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     return handleSpr(ctx, subscriber, hostConfig, store);
   }
 
+  // VEU signature and cancellation carry only signature data (NumSegments 0) and are processed at once
+  if (orderType === 'HVE' || orderType === 'HVS') {
+    return processVeuSignature(ctx, store, subscriber, hostConfig, orderType);
+  }
+
+  // Customer protocol downloads can be switched off per subscriber in the admin API/UI
+  if (PROTOCOL_ORDER_TYPES.includes(orderType) && !subscriber.protocolDownloadsAllowed) {
+    return buildEbicsResponse({
+      technicalCode: ReturnCode.EBICS_OK,
+      businessCode: ReturnCode.EBICS_AUTHORISATION_ORDER_TYPE_FAILED,
+      transactionPhase: 'Initialisation',
+    });
+  }
+
   // Upload detection: NumSegments in request static header = upload
   const numSegmentsStr = xpathString('//ebics:header/ebics:static/ebics:NumSegments/text()', ctx.doc);
   if (numSegmentsStr) {
-    return handleUploadInit(ctx, config, subscriber, hostConfig, partnerId!, userId!, parseInt(numSegmentsStr, 10), orderType);
+    return handleUploadInit(ctx, config, subscriber, hostConfig, partnerId!, userId!, parseInt(numSegmentsStr, 10), orderType, systemId);
   }
 
   const handlers: Record<string, DownloadOrderHandler> = {
@@ -217,6 +245,11 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     HKD: handleHkd,
     HAA: handleHaa,
     HAC: handleHac,
+    PTK: handlePtk,
+    HVU: handleHvu,
+    HVZ: handleHvz,
+    HVD: handleHvd,
+    HVT: handleHvt,
     BTD: handleBtd,
   };
 
@@ -225,8 +258,20 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     return errorResponse(ReturnCode.EBICS_UNSUPPORTED_ORDER_TYPE);
   }
 
-  const orderDataXml = handler(ctx, subscriber, hostConfig, store);
-  if (orderDataXml === null) {
+  let orderData: DownloadOrderData;
+  try {
+    orderData = handler(ctx, subscriber, hostConfig, store);
+  } catch (err) {
+    if (err instanceof OrderRejection) {
+      return buildEbicsResponse({
+        technicalCode: ReturnCode.EBICS_OK,
+        businessCode: err.returnCode,
+        transactionPhase: 'Initialisation',
+      });
+    }
+    throw err;
+  }
+  if (orderData === null) {
     return buildEbicsResponse({
       technicalCode: ReturnCode.EBICS_OK,
       businessCode: ReturnCode.EBICS_NO_DOWNLOAD_DATA_AVAILABLE,
@@ -234,11 +279,43 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     });
   }
 
-  if (!subscriber.keys.encryptionCertificate) {
+  if (!recipient.keys.encryptionCertificate) {
     return errorResponse(ReturnCode.EBICS_INVALID_USER_STATE);
   }
 
-  const subscriberEncPubKey = extractPublicKeyFromCertBase64(subscriber.keys.encryptionCertificate);
+  if (config.validatePayloads) {
+    const documents = typeof orderData === 'string' ? [orderData] : orderData.documents.map((d) => d.content);
+    for (const document of documents) {
+      if (typeof document !== 'string') continue;
+      try {
+        validatePayload(document);
+      } catch (err) {
+        logError(`${orderType} payload XSD validation (server bug)`, err);
+      }
+    }
+  }
+
+  if (hacDownloadEvents() && orderType !== 'HAC' && orderType !== 'PTK') {
+    const service = (name: string) => xpathString(`//ebics:BTDOrderParams/ebics:Service/ebics:${name}/text()`, ctx.doc);
+    recordEvent(
+      store,
+      {
+        partnerId,
+        userId,
+        orderId: store.nextOrderId(partnerId),
+        adminOrderType: orderType,
+        serviceName: service('ServiceName'),
+        scope: service('Scope'),
+        serviceOption: service('ServiceOption'),
+        containerType: xpathString('//ebics:BTDOrderParams/ebics:Service/ebics:Container/@containerType', ctx.doc),
+        msgName: service('MsgName'),
+      },
+      'FILE_DOWNLOAD',
+      { reasonCode: 'TS01' },
+    );
+  }
+
+  const subscriberEncPubKey = extractPublicKeyFromCertBase64(recipient.keys.encryptionCertificate);
   const bankEncCertDer = base64Decode(
     hostConfig.bankKeys.encryptionCertificate
       .replace(/-----BEGIN CERTIFICATE-----/g, '')
@@ -246,7 +323,9 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
       .replace(/\s/g, ''),
   );
 
-  const download = prepareDownload(orderDataXml, subscriberEncPubKey, bankEncCertDer);
+  const containerType = xpathString('//ebics:OrderDetails//ebics:Service/ebics:Container/@containerType', ctx.doc);
+  const packed = packDownload(ctx, orderData, containerType);
+  const download = prepareDownload(packed.data, subscriberEncPubKey, bankEncCertDer);
   const txId = generateTransactionId();
 
   store.createTransaction({
@@ -262,6 +341,8 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     segments: download.segments,
     transactionKey: download.wrappedTransactionKey,
     encKeyDigest: download.encKeyDigest,
+    deliveryKind: packed.deliveryKind,
+    deliveryKeys: packed.deliveryKeys,
   });
 
   if (download.numSegments > 1) {
@@ -312,6 +393,11 @@ function handleTransactionContinuation(
   }
 
   if (phase === 'Receipt') {
+    // A positive receipt (0) confirms the download: its items are not handed out again without DateRange
+    const receiptCode = xpathString('//ebics:TransferReceipt/ebics:ReceiptCode/text()', ctx.doc);
+    if (receiptCode === '0' && tx.deliveryKind && tx.deliveryKeys?.length) {
+      store.markDelivered(tx.partnerId, tx.deliveryKind, tx.deliveryKeys);
+    }
     store.deleteTransaction(transactionId);
 
     return buildEbicsResponse({
@@ -358,11 +444,16 @@ function handleUploadInit(
   userId: string,
   numSegments: number,
   orderType: string,
+  systemId?: string,
 ): HandlerResult {
   const { store, hostId } = config;
 
   const serviceName = xpathString('//ebics:BTUOrderParams/ebics:Service/ebics:ServiceName/text()', ctx.doc);
   const msgName = xpathString('//ebics:BTUOrderParams/ebics:Service/ebics:MsgName/text()', ctx.doc);
+  const serviceOption = xpathString('//ebics:BTUOrderParams/ebics:Service/ebics:ServiceOption/text()', ctx.doc);
+  const signatureFlag =
+    (xpathSelect("//*[local-name()='BTUOrderParams']/*[local-name()='SignatureFlag']", ctx.doc) as Node[]).length > 0;
+  const requestEds = xpathString('//ebics:BTUOrderParams/ebics:SignatureFlag/@requestEDS', ctx.doc) === 'true';
 
   const wrappedKey = xpathString('//ebics:body/ebics:DataTransfer/ebics:DataEncryptionInfo/ebics:TransactionKey/text()', ctx.doc);
   const signatureData = xpathString('//ebics:body/ebics:DataTransfer/ebics:SignatureData/text()', ctx.doc);
@@ -372,6 +463,8 @@ function handleUploadInit(
   }
 
   const txId = generateTransactionId();
+  // Banks allocate an OrderID per upload and echo it in the responses (HAC refers to it)
+  const orderId = store.nextOrderId(partnerId);
 
   store.createTransaction({
     transactionId: txId,
@@ -389,6 +482,11 @@ function handleUploadInit(
     signatureData: signatureData ?? undefined,
     serviceName: serviceName ?? undefined,
     msgName: msgName ?? undefined,
+    orderId,
+    serviceOption: serviceOption ?? undefined,
+    signatureFlag,
+    requestEds,
+    systemId,
   });
 
   return {
@@ -397,6 +495,7 @@ function handleUploadInit(
       businessCode: ReturnCode.EBICS_OK,
       transactionId: txId,
       transactionPhase: 'Initialisation',
+      orderId,
     }),
     logEntry: {
       orderType,
@@ -437,6 +536,7 @@ function finalizeUpload(store: AppStore, transactionId: string): ReturnCode {
   }
 
   let businessCode = ReturnCode.EBICS_OK;
+  let rejection: { message: string; reasonCode: string } | undefined;
   try {
     if (tx.segments.length > 0) {
       const rawContent = decryptUpload(
@@ -446,17 +546,35 @@ function finalizeUpload(store: AppStore, transactionId: string): ReturnCode {
       );
       const subscriber = store.getSubscriber(tx.partnerId, tx.userId);
       const sub = subscriber ?? { partnerId: tx.partnerId, userId: tx.userId } as Subscriber;
+      const signature = {
+        signatureData: tx.signatureData,
+        transactionKey: tx.transactionKey,
+        bankEncryptionPrivateKey: hostConfig.bankKeys.encryptionPrivateKey,
+      };
 
       switch (tx.orderType) {
         case 'PUB':
-          businessCode = handlePub(rawContent, sub, store);
-          break;
         case 'HCA':
-          businessCode = handleHcaKeyMgmt(rawContent, sub, store);
+        case 'HCS': {
+          // Chapter 4.6.1: exactly one EU of the subscriber whose keys change (any signature class), verified with the
+          // signature key registered so far
+          const signers = verifyUserSignatureData(store, {
+            partnerId: tx.partnerId,
+            signatureDataXml: decryptSignatureData(tx.signatureData ?? '', tx.transactionKey, hostConfig.bankKeys.encryptionPrivateKey),
+            data: rawContent,
+          });
+          if (signers.length !== 1 || signers[0]!.userId !== tx.userId) {
+            throw new SignatureCheckError(
+              ReturnCode.EBICS_SIGNATURE_VERIFICATION_FAILED,
+              'DS0G',
+              `${tx.orderType} erfordert genau eine EU des Teilnehmers ${tx.partnerId}/${tx.userId}`,
+            );
+          }
+          if (tx.orderType === 'PUB') businessCode = handlePub(rawContent, sub, store);
+          else if (tx.orderType === 'HCA') businessCode = handleHcaKeyMgmt(rawContent, sub, store);
+          else businessCode = handleHcs(rawContent, sub, store);
           break;
-        case 'HCS':
-          businessCode = handleHcs(rawContent, sub, store);
-          break;
+        }
         default:
           businessCode = handleBtu(
             rawContent,
@@ -464,13 +582,28 @@ function finalizeUpload(store: AppStore, transactionId: string): ReturnCode {
             tx.msgName,
             sub,
             store,
+            { orderId: tx.orderId, serviceOption: tx.serviceOption, signatureFlag: tx.signatureFlag, requestEds: tx.requestEds, signature, technicalUserId: tx.systemId },
           );
           break;
       }
     }
   } catch (err) {
-    logError(`upload processing (${tx.orderType})`, err);
-    businessCode = ReturnCode.EBICS_PROCESSING_ERROR;
+    if (err instanceof SignatureCheckError) {
+      businessCode = err.returnCode;
+      rejection = { message: err.message, reasonCode: err.reasonCode };
+    } else {
+      logError(`upload processing (${tx.orderType})`, err);
+      businessCode = ReturnCode.EBICS_PROCESSING_ERROR;
+    }
+  }
+
+  if (tx.orderId && (tx.orderType === 'PUB' || tx.orderType === 'HCA' || tx.orderType === 'HCS')) {
+    const orderCtx = { partnerId: tx.partnerId, userId: tx.userId, orderId: tx.orderId, adminOrderType: tx.orderType };
+    if (businessCode === ReturnCode.EBICS_OK) {
+      recordUploadCompleted(store, orderCtx);
+    } else {
+      recordUploadRejected(store, orderCtx, rejection?.message ?? `Return code ${businessCode}`, rejection?.reasonCode);
+    }
   }
 
   // Keep the record (marked finalized) to acknowledge an optional client Receipt.
@@ -494,6 +627,7 @@ function handleUploadContinuation(
       businessCode,
       transactionId,
       transactionPhase: 'Receipt',
+      orderId: tx.orderId,
     });
   }
 
@@ -520,5 +654,37 @@ function handleUploadContinuation(
     transactionPhase: 'Transfer',
     segmentNumber,
     lastSegment,
+    orderId: tx.orderId,
   });
+}
+
+/**
+ * Turns handler output into order data bytes. With `<Container containerType="ZIP">` the documents
+ * are packed into a ZIP (as clients expect for BTD); without a container a plain
+ * string is sent unchanged and multi-document payloads are joined.
+ */
+function packDownload(
+  ctx: HandlerContext,
+  orderData: string | DownloadPayload,
+  containerType: string | undefined,
+): { data: string | Buffer; deliveryKind?: DownloadPayload['deliveryKind']; deliveryKeys?: string[] } {
+  if (typeof orderData === 'string') {
+    if (containerType !== 'ZIP') return { data: orderData };
+    const msgName = xpathString('//ebics:OrderDetails//ebics:Service/ebics:MsgName/text()', ctx.doc) ?? 'orderdata';
+    const extension = orderData.trimStart().startsWith('<') ? 'xml' : 'txt';
+    return { data: createZip([{ name: `${msgName}.${extension}`, content: orderData }]) };
+  }
+
+  const contents = orderData.documents.map((d) => d.content);
+  return {
+    data: containerType === 'ZIP'
+      ? createZip(orderData.documents)
+      : contents.length === 1
+        ? contents[0]!
+        : contents.every((c) => typeof c === 'string')
+          ? contents.join('\n')
+          : Buffer.concat(contents.map((c) => (typeof c === 'string' ? Buffer.from(`${c}\n`) : c))),
+    deliveryKind: orderData.deliveryKind,
+    deliveryKeys: orderData.deliveryKeys,
+  };
 }
