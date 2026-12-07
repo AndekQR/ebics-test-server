@@ -8,9 +8,11 @@
   "scripts": {
     "dev": "pnpm --filter @ebics-test-server/server dev",
     "dev:admin": "pnpm --filter @ebics-test-server/admin-ui dev",
+    "open:admin": "start http://localhost:4150/admin",
     "build:admin": "pnpm --filter @ebics-test-server/admin-ui build",
     "start": "pnpm --filter @ebics-test-server/server start",
     "test": "pnpm --filter @ebics-test-server/server test",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "dev:ngrok": "ngrok http 4150 --traffic-policy-file .\\ngrok-policy.yml"
   }
 }
