@@ -21,6 +21,7 @@ import { parseXml, xpathString } from '../../src/protocol/xml-parser.js';
 import { SubscriberState } from '../../src/store/types.js';
 import { extractPublicKeyFromCertBase64 } from '../../src/protocol/xml-signature.js';
 import type { SqliteStore } from '../../src/store/sqlite-store.js';
+import { bankPublicKeyDigest } from '../../src/bank/bank-keys.js';
 
 function certToBase64(pem: string): string {
   return pem.replace(/-----BEGIN CERTIFICATE-----/g, '').replace(/-----END CERTIFICATE-----/g, '').replace(/\s/g, '');
@@ -228,6 +229,16 @@ describe('Key Management', () => {
 
       const stale = await postEbics(app, buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HTD'));
       expect(await stale.text()).toContain('<ReturnCode>091008</ReturnCode>');
+    });
+
+    it('should accept and, after a rotation, reject public key digests as node-ebics-client sends them', async () => {
+      const publicKeyDigest = (pem: string) => Buffer.from(bankPublicKeyDigest(pem), 'hex').toString('base64');
+      const request = () =>
+        buildEbicsDownloadInitRequest(HOST_ID, PARTNER_ID, USER_ID, clientKeys, bankCerts, 'HTD', undefined, undefined, publicKeyDigest);
+
+      expect(await (await postEbics(app, request())).text()).toContain('<ReturnCode>000000</ReturnCode>');
+      await app.request('/api/host/bank-keys/rotate', { method: 'POST' });
+      expect(await (await postEbics(app, request())).text()).toContain('<ReturnCode>091008</ReturnCode>');
     });
 
     it('should keep rejecting keys from earlier rotations', async () => {

@@ -261,11 +261,13 @@ export function buildEbicsDownloadInitRequest(
   orderType: string,
   btdParams?: DownloadParams,
   standardParams?: { dateRange?: DateRange },
+  /** Digest function for BankPubKeyDigests; default: certificate digest */
+  bankKeyDigest: (certPem: string) => string = computeCertDigest,
 ): string {
   const nonce = generateNonce();
   const timestamp = new Date().toISOString();
-  const authDigest = computeCertDigest(bankCerts.authCertPem);
-  const encDigest = computeCertDigest(bankCerts.encCertPem);
+  const authDigest = bankKeyDigest(bankCerts.authCertPem);
+  const encDigest = bankKeyDigest(bankCerts.encCertPem);
 
   let orderParams: string;
   if (orderType === 'BTD' && btdParams) {

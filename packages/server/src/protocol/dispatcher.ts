@@ -34,6 +34,7 @@ import { handleHvd, handleHvt, handleHvu, handleHvz, processVeuSignature } from 
 import { handlePtk } from '../handlers/ptk.js';
 import { SignatureCheckError, decryptSignatureData, verifyUserSignatureData } from '../banking/electronic-signatures.js';
 import { hacDownloadEvents } from '../config/feature-flags.js';
+import { currentBankKeyDigests } from '../bank/bank-keys.js';
 import { PROTOCOL_ORDER_TYPES } from '../handlers/partner-info.js';
 
 export interface DispatcherConfig {
@@ -205,7 +206,7 @@ function handleTransactionInit(ctx: HandlerContext, config: DispatcherConfig): H
     xpathString('//ebics:header/ebics:static/ebics:BankPubKeyDigests/ebics:Authentication/text()', ctx.doc),
     xpathString('//ebics:header/ebics:static/ebics:BankPubKeyDigests/ebics:Encryption/text()', ctx.doc),
   ];
-  if (bankPubKeyDigests.some((digest) => digest && hostConfig.retiredBankKeyDigests?.includes(digest.trim()))) {
+  if (bankPubKeyDigests.some((digest) => digest && !currentBankKeyDigests(hostConfig).includes(digest.trim()))) {
     return errorResponse(ReturnCode.EBICS_BANK_PUBKEY_UPDATE_REQUIRED);
   }
 

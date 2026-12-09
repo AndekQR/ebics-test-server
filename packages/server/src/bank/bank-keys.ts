@@ -37,6 +37,18 @@ export function rotateBankKeys(config: HostConfig, options: { signWithPreviousKe
 }
 
 /**
+ * BankPubKeyDigests values that name the current bank keys. Clients send either the certificate digest or, like
+ * node-ebics-client, the public key digest in base64; any other value means the client holds outdated bank keys.
+ */
+export function currentBankKeyDigests(config: HostConfig): string[] {
+  const { authenticationCertificate, encryptionCertificate } = config.bankKeys;
+  return [authenticationCertificate, encryptionCertificate].flatMap((pem) => [
+    bankCertificateDigest(pem),
+    Buffer.from(bankPublicKeyDigest(pem), 'hex').toString('base64'),
+  ]);
+}
+
+/**
  * New bank keys with self-signed certificates, or, with `issuers`, certificates signed by the previous bank keys
  * (EBICS 3.0.2 chapter 4.6.2: Z2 signed by Z1), so clients can adopt them without a manual check.
  */
